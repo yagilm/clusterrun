@@ -610,14 +610,21 @@ func main() {
 			parseBool := func(v string) bool {
 				return v == "true" || v == "1" || v == "yes"
 			}
-			if v, ok := cfgVals["hosts"]; ok && !set["H"] && !set["hosts"] {
-				hostsVal = v
-			}
-			if v, ok := cfgVals["hosts-file"]; ok && !set["f"] && !set["hosts-file"] {
-				hostsFileVal = v
-			}
-			if v, ok := cfgVals["zone-file"]; ok && !set["z"] && !set["zone-file"] {
-				zoneFileVal = v
+			// Host sources are treated as a group: if any of -H/-f/-z is given
+			// on the command line, ignore all host sources from the config file.
+			hostSourceOnCLI := set["H"] || set["hosts"] ||
+				set["f"] || set["hosts-file"] ||
+				set["z"] || set["zone-file"]
+			if !hostSourceOnCLI {
+				if v, ok := cfgVals["hosts"]; ok {
+					hostsVal = v
+				}
+				if v, ok := cfgVals["hosts-file"]; ok {
+					hostsFileVal = v
+				}
+				if v, ok := cfgVals["zone-file"]; ok {
+					zoneFileVal = v
+				}
 			}
 			if v, ok := cfgVals["timeout"]; ok && !set["timeout"] {
 				if n, err := strconv.Atoi(v); err == nil {

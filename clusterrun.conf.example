@@ -8,6 +8,8 @@
 # Uncomment and edit the lines you want to use.
 
 # Host selection (pick one or combine)
+# If any of -H, -f or -z is given on the command line, all three settings
+# below are ignored.
 #hosts = web1,web2,web3
 #hosts-file = /etc/clusterrun/hosts.txt
 #zone-file = /etc/clusterrun/example.com.zone
