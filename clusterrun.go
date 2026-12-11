@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,33 +113,150 @@ func classifySSHError(stderr string) string {
 	}
 }
 
-func runSCP(host, src, dst, savedAs string, scpArgs []string, timeout time.Duration, wg *sync.WaitGroup, results chan<- Result) {
-	defer wg.Done()
+// Debug logging. Enabled with --debug; all output goes to stderr.
+var (
+	debugMode  bool
+	debugMu    sync.Mutex
+	debugStart = time.Now()
+)
 
-	start := time.Now()
+// debugf prints a timestamped debug line, optionally tagged with a host.
+func debugf(host, format string, args ...any) {
+	if !debugMode {
+		return
+	}
+	debugMu.Lock()
+	defer debugMu.Unlock()
+	prefix := fmt.Sprintf("%s[debug %8.3fs]%s ", colorYellow, time.Since(debugStart).Seconds(), colorReset)
+	if host != "" {
+		prefix += colorCyan + host + colorReset + ": "
+	}
+	// \r\033[K clears the [n/total] progress counter before printing.
+	fmt.Fprintf(os.Stderr, "\r\033[K%s%s\n", prefix, fmt.Sprintf(format, args...))
+}
+
+// debugLineWriter forwards every complete line written to it to debugf,
+// so remote output is visible live while a host is still running.
+type debugLineWriter struct {
+	host, stream string
+	buf          []byte
+}
+
+func (w *debugLineWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			break
+		}
+		debugf(w.host, "%s: %s", w.stream, strings.TrimRight(string(w.buf[:i]), "\r"))
+		w.buf = w.buf[i+1:]
+	}
+	return len(p), nil
+}
+
+func (w *debugLineWriter) flush() {
+	if len(w.buf) > 0 {
+		debugf(w.host, "%s: %s", w.stream, string(w.buf))
+		w.buf = nil
+	}
+}
+
+// verboseNoise matches lines that ssh/scp -v add to stderr; they are
+// removed before classifying an error so debug mode does not change it.
+var verboseNoise = regexp.MustCompile(`^(debug\d+: |OpenSSH_|Authenticated to |Transferred: |Bytes per second|Executing: |Sending file modes|Sink: )`)
+
+func stripVerbose(stderr string) string {
+	var kept []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if !verboseNoise.MatchString(line) {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+func shellQuote(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		if a != "" && !strings.ContainsAny(a, " \t\n'\"\\$`;&|<>(){}*?[]!#~") {
+			quoted[i] = a
+		} else {
+			quoted[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(quoted, " ")
+}
+
+// execRemote runs an ssh/scp command with a timeout and returns its output.
+func execRemote(host, name string, args []string, timeout time.Duration) (stdout, stderr string, returnCode int, timedOut bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	args := append(scpArgs, src, dst)
-	cmd := exec.CommandContext(ctx, "scp", args...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	if debugMode {
+		args = append([]string{"-v"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	// After the timeout kills the process, don't wait forever for its output
+	// pipes: a leftover child (e.g. a ControlMaster or ProxyCommand) can keep
+	// them open and would otherwise block Wait indefinitely.
+	cmd.WaitDelay = 5 * time.Second
 
-	if ctx.Err() == context.DeadlineExceeded {
-		results <- Result{host: host, returnCode: -1, timedOut: true, duration: time.Since(start)}
-		return
+	var outBuf, errBuf strings.Builder
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	var outDbg, errDbg *debugLineWriter
+	if debugMode {
+		outDbg = &debugLineWriter{host: host, stream: "stdout"}
+		errDbg = &debugLineWriter{host: host, stream: "stderr"}
+		cmd.Stdout = io.MultiWriter(&outBuf, outDbg)
+		cmd.Stderr = io.MultiWriter(&errBuf, errDbg)
+		debugf(host, "exec: %s %s", name, shellQuote(args))
 	}
 
-	returnCode := 0
-	var failReason string
+	start := time.Now()
+	err := cmd.Start()
+	if err == nil {
+		debugf(host, "started pid %d", cmd.Process.Pid)
+		err = cmd.Wait()
+	}
+	if debugMode {
+		outDbg.flush()
+		errDbg.flush()
+	}
+
+	stdout = outBuf.String()
+	stderr = stripVerbose(errBuf.String())
+
+	if ctx.Err() == context.DeadlineExceeded {
+		debugf(host, "timed out after %s (err: %v)", time.Since(start).Round(time.Millisecond), err)
+		return stdout, stderr, -1, true
+	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			returnCode = exitErr.ExitCode()
 		} else {
 			returnCode = -1
 		}
-		failReason = classifySSHError(stderr.String())
+	}
+	debugf(host, "finished: exit code %d after %s (err: %v)", returnCode, time.Since(start).Round(time.Millisecond), err)
+	return stdout, stderr, returnCode, false
+}
+
+func runSCP(host, src, dst, savedAs string, scpArgs []string, timeout time.Duration, wg *sync.WaitGroup, results chan<- Result) {
+	defer wg.Done()
+
+	start := time.Now()
+	args := append(append([]string{}, scpArgs...), src, dst)
+	_, stderr, returnCode, timedOut := execRemote(host, "scp", args, timeout)
+	if timedOut {
+		results <- Result{host: host, returnCode: -1, timedOut: true, duration: time.Since(start)}
+		return
+	}
+
+	var failReason string
+	if returnCode != 0 {
+		failReason = classifySSHError(stderr)
 	}
 
 	output := ""
@@ -152,38 +271,22 @@ func runSSH(host, command string, sshArgs []string, timeout time.Duration, wg *s
 	defer wg.Done()
 
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	args := append(sshArgs, host, command)
-	cmd := exec.CommandContext(ctx, "ssh", args...)
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-
-	if ctx.Err() == context.DeadlineExceeded {
+	args := append(append([]string{}, sshArgs...), host, command)
+	stdout, stderr, returnCode, timedOut := execRemote(host, "ssh", args, timeout)
+	if timedOut {
 		results <- Result{host: host, returnCode: -1, timedOut: true, duration: time.Since(start)}
 		return
 	}
 
-	returnCode := 0
 	var failReason string
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			returnCode = exitErr.ExitCode()
-		} else {
-			returnCode = -1
-		}
-		failReason = classifySSHError(stderr.String())
+	if returnCode != 0 {
+		failReason = classifySSHError(stderr)
 	}
-
-	output := strings.TrimRight(stdout.String(), "\n")
 
 	results <- Result{
 		host:       host,
 		returnCode: returnCode,
-		output:     output,
+		output:     strings.TrimRight(stdout, "\n"),
 		failReason: failReason,
 		duration:   time.Since(start),
 	}
@@ -496,7 +599,8 @@ func renderDashboard(entries []dashEntry, hostWidth, tick, linesPrinted int, mon
 }
 
 // findConfigFile returns the path to the first config file found, or "".
-// It checks ./clusterrun.conf first, then ~/.clusterrun.
+// It checks ./clusterrun.conf first, then ~/.clusterrun.conf, then the
+// legacy ~/.clusterrun.
 func findConfigFile() string {
 	if _, err := os.Stat("clusterrun.conf"); err == nil {
 		if abs, err := filepath.Abs("clusterrun.conf"); err == nil {
@@ -505,9 +609,11 @@ func findConfigFile() string {
 		return "clusterrun.conf"
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		p := filepath.Join(home, ".clusterrun")
-		if _, err := os.Stat(p); err == nil {
-			return p
+		for _, name := range []string{".clusterrun.conf", ".clusterrun"} {
+			p := filepath.Join(home, name)
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
 		}
 	}
 	return ""
@@ -535,7 +641,7 @@ func parseConfigFile(path string) (map[string]string, error) {
 }
 
 func main() {
-	var hostsVal, hostsFileVal, zoneFileVal, filterVal, zoneDomain string
+	var hostsVal, hostsFileVal, zoneFileVal, filterVal, zoneDomain, domainVal string
 	var dryRun, strictHostKey, shortOutput, dashboardMode, monitorMode, showVersion bool
 	var timeoutSec int
 	var uploadVal, downloadVal, destVal string
@@ -560,6 +666,8 @@ func main() {
 	flag.BoolVar(&dashboardMode, "dashboard", false, "")
 	flag.BoolVar(&monitorMode, "m", false, "")
 	flag.BoolVar(&monitorMode, "monitor", false, "")
+	flag.BoolVar(&debugMode, "debug", false, "")
+	flag.StringVar(&domainVal, "domain", "", "")
 
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: clusterrun [options] <command>")
@@ -570,6 +678,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  -H, --hosts <host1,host2,...>   Comma-separated list of hostnames")
 		fmt.Fprintln(os.Stderr, "  -f, --hosts-file <file>         File with one hostname per line (# comments allowed)")
 		fmt.Fprintln(os.Stderr, "  -z, --zone-file <file>          DNS zone file; hosts are taken from A/AAAA records")
+		fmt.Fprintln(os.Stderr, "      --domain <domain>           Default domain appended to bare hostnames (server1 → server1.<domain>)")
 		fmt.Fprintln(os.Stderr, "  -F, --filter <regex>            Filter hostnames by regular expression")
 		fmt.Fprintln(os.Stderr, "                                  When used, prompts for confirmation before running")
 		fmt.Fprintln(os.Stderr, "      --dry-run                   Print what would be run on which servers without executing")
@@ -581,6 +690,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "      --upload <local_file>        Upload file to all hosts; remote path given as argument")
 		fmt.Fprintln(os.Stderr, "      --download <remote_file>     Download file from all hosts; saved as <shortname>_<file>")
 		fmt.Fprintln(os.Stderr, "      --dest <dir>                 Destination directory for --download (default: .)")
+		fmt.Fprintln(os.Stderr, "      --debug                      Log per-host progress, live output and ssh -v details to stderr")
 		fmt.Fprintln(os.Stderr, "      --version                    Print version and exit")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "Examples:")
@@ -639,6 +749,12 @@ func main() {
 			}
 			if v, ok := cfgVals["monitor"]; ok && !set["m"] && !set["monitor"] {
 				monitorMode = parseBool(v)
+			}
+			if v, ok := cfgVals["domain"]; ok && !set["domain"] {
+				domainVal = v
+			}
+			if v, ok := cfgVals["debug"]; ok && !set["debug"] {
+				debugMode = parseBool(v)
 			}
 			fmt.Println("Using config file", cfgPath)
 		}
@@ -725,7 +841,16 @@ func main() {
 		hosts = append(hosts, zoneHosts...)
 	}
 
-	// Expand bare names to FQDNs and deduplicate when a zone domain is known.
+	// Default domain: --domain on the command line wins over the zone file's
+	// domain; a domain from the config file is used only when the zone file
+	// does not provide one.
+	domainOnCLI := false
+	flag.Visit(func(f *flag.Flag) { domainOnCLI = domainOnCLI || f.Name == "domain" })
+	if d := strings.Trim(strings.TrimSpace(domainVal), "."); d != "" && (domainOnCLI || zoneDomain == "") {
+		zoneDomain = d
+	}
+
+	// Expand bare names to FQDNs and deduplicate when a domain is known.
 	if zoneDomain != "" {
 		seen := make(map[string]bool)
 		j := 0
@@ -833,6 +958,14 @@ func main() {
 	sshArgs := []string{"-o", hostKeyCheck, "-o", "BatchMode=yes"}
 	timeout := time.Duration(timeoutSec) * time.Second
 
+	if debugMode {
+		if dashboardMode {
+			dashboardMode = false
+			debugf("", "dashboard disabled: it cannot be combined with --debug output")
+		}
+		debugf("", "running on %d host(s) with timeout %s: %s", len(hosts), timeout, strings.Join(hosts, ", "))
+	}
+
 	runStart := time.Now()
 	results := make(chan Result, len(hosts))
 	var wg sync.WaitGroup
@@ -868,6 +1001,40 @@ func main() {
 
 	total := len(hosts)
 	var allResults []Result
+
+	// In debug mode, periodically report which hosts have not finished yet.
+	var pendingMu sync.Mutex
+	pending := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		pending[h] = true
+	}
+	heartbeatDone := make(chan struct{})
+	defer close(heartbeatDone)
+	if debugMode {
+		go func() {
+			t := time.NewTicker(5 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					pendingMu.Lock()
+					var waiting []string
+					for _, h := range hosts {
+						if pending[h] {
+							waiting = append(waiting, h)
+						}
+					}
+					pendingMu.Unlock()
+					if len(waiting) > 0 {
+						debugf("", "still waiting on %d/%d host(s) after %s: %s",
+							len(waiting), total, time.Since(runStart).Round(time.Second), strings.Join(waiting, ", "))
+					}
+				case <-heartbeatDone:
+					return
+				}
+			}
+		}()
+	}
 
 	if dashboardMode {
 		hostIndex := make(map[string]int, len(hosts))
@@ -940,7 +1107,12 @@ func main() {
 	} else {
 		for r := range results {
 			allResults = append(allResults, r)
+			pendingMu.Lock()
+			delete(pending, r.host)
+			pendingMu.Unlock()
+			debugMu.Lock()
 			fmt.Fprintf(os.Stderr, "\r[%d/%d]", len(allResults), total)
+			debugMu.Unlock()
 		}
 		fmt.Fprint(os.Stderr, "\r        \r")
 		printResults(allResults, zoneDomain, shortOutput, monitorMode, timeoutSec)

@@ -2,7 +2,7 @@
 #
 # Copy this file to:
 #   ./clusterrun.conf      — applies only in the current directory
-#   ~/.clusterrun          — applies for all invocations by this user
+#   ~/.clusterrun.conf     — applies for all invocations by this user
 #
 # Command-line flags always override values set here.
 # Uncomment and edit the lines you want to use.
@@ -14,6 +14,11 @@
 #hosts-file = /etc/clusterrun/hosts.txt
 #zone-file = /etc/clusterrun/example.com.zone
 
+# Default domain appended to bare hostnames (server1 -> server1.example.com).
+# Applies to -H and hosts files too. A zone file's domain takes precedence
+# over this setting; --domain on the command line overrides both.
+#domain = example.com
+
 # Per-host timeout in seconds (default: 30)
 #timeout = 30
 
@@ -23,3 +28,6 @@
 
 # Collect CPU / memory / disk metrics
 #monitor = true
+
+# Log per-host progress, live output and ssh -v details to stderr
+#debug = true

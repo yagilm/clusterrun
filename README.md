@@ -71,8 +71,11 @@ clusterrun [options] --download <remote_file>
 | `-H, --hosts <h1,h2,...>` | Comma-separated list of hostnames |
 | `-f, --hosts-file <file>` | Plain text file, one hostname per line (`#` comments allowed) |
 | `-z, --zone-file <file>` | DNS zone file; hosts taken from A/AAAA records |
+| `--domain <domain>` | Default domain appended to bare hostnames (`server1` → `server1.<domain>`) |
 
 When a zone file with a `$ORIGIN` directive is used, bare hostnames are automatically expanded to FQDNs. If `$ORIGIN` is absent, the domain is inferred from the filename (e.g. `example.com.zone` → `example.com`).
+
+A default domain (`--domain`, or `domain = ...` in the config file) expands bare hostnames from any source, including `-H` and hosts files. Names that already contain a dot are left unchanged. Precedence: `--domain` on the command line, then the zone file's domain, then `domain` from the config file.
 
 ### Filtering
 
@@ -89,6 +92,7 @@ When a filter is used the tool shows the matched hosts and the operation to be p
 | `--dry-run` | Print what would run on which hosts without executing anything |
 | `--timeout <seconds>` | Per-host timeout in seconds (default: `30`) |
 | `--strict-host-key` | Reject unknown host keys instead of auto-accepting |
+| `--debug` | Log per-host progress, live output and `ssh -v` details to stderr; every 5s lists hosts still running |
 
 ### File Transfer
 
@@ -106,6 +110,18 @@ Downloaded files are saved into an automatically created directory named `downlo
 |------|-------------|
 | `-s, --short` | Compact single-line output per host |
 | `-D, --dashboard` | Live updating table during execution |
+
+---
+
+## Configuration File
+
+Defaults can be set in a `key = value` file (`#` comments allowed). The first file found is used:
+
+1. `./clusterrun.conf` (current directory)
+2. `~/.clusterrun.conf`
+3. `~/.clusterrun` (legacy name)
+
+Command-line flags always override the file. If any of `-H`, `-f` or `-z` is given on the command line, all host sources from the file are ignored. See [`clusterrun.conf.example`](clusterrun.conf.example) for every key (`hosts`, `hosts-file`, `zone-file`, `domain`, `timeout`, `short`, `dashboard`, `monitor`, `debug`).
 
 ---
 
